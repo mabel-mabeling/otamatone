@@ -1,0 +1,304 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Otamatone Prototype</title>
+  <link rel="stylesheet" href="./index.css" />
+</head>
+<body>
+  <main class="frame">
+    <h1 class="title">OTAMATONE</h1>
+    <p class="subtitle">Press and drag the center strip to change the pitch.</p>
+
+    <section class="controls-panel" aria-label="Sound controls">
+      <div class="control-group">
+        <p class="control-label">Octave</p>
+        <div class="radio-group">
+          <label class="radio-card">
+            <input type="radio" name="octave" value="-12" />
+            <span>Low</span>
+          </label>
+          <label class="radio-card">
+            <input type="radio" name="octave" value="0" checked />
+            <span>Middle</span>
+          </label>
+          <label class="radio-card">
+            <input type="radio" name="octave" value="12" />
+            <span>High</span>
+          </label>
+        </div>
+      </div>
+
+      <div class="control-group">
+        <label class="control-label" for="volume-control">Volume</label>
+        <div class="volume-row">
+          <input
+            type="range"
+            id="volume-control"
+            min="0"
+            max="100"
+            value="45"
+            aria-label="Volume"
+          />
+          <span class="volume-value" id="volume-value">45%</span>
+        </div>
+      </div>
+    </section>
+
+    <section class="showcase" aria-label="Otamatone mockup">
+      <div class="otamatone">
+        <div class="note-head">
+          <div class="face">
+            <span class="eye left" aria-hidden="true"></span>
+            <span class="eye right" aria-hidden="true"></span>
+            <div class="mouth" aria-hidden="true"></div>
+          </div>
+        </div>
+
+        <div class="stem">
+          <div
+            class="play-strip"
+            id="play-strip"
+            aria-label="Play area"
+            role="slider"
+            aria-valuemin="60"
+            aria-valuemax="83"
+            aria-valuenow="71"
+            aria-valuetext="B4"
+            tabindex="0"
+          >
+            <div class="play-indicator" id="play-indicator" aria-hidden="true"></div>
+          </div>
+        </div>
+
+        <div class="base-shadow" aria-hidden="true"></div>
+      </div>
+    </section>
+
+    <section class="status-panel" aria-live="polite">
+      <p class="status-label">Current note</p>
+      <p class="status-value" id="note-label">B4</p>
+      <p class="status-frequency" id="note-frequency">493.88 Hz</p>
+      <p class="status-meta" id="sound-settings">Octave: Middle | Volume: 45%</p>
+    </section>
+  </main>
+
+  <script>
+    const playStrip = document.getElementById("play-strip");
+    const playIndicator = document.getElementById("play-indicator");
+    const noteLabel = document.getElementById("note-label");
+    const noteFrequency = document.getElementById("note-frequency");
+    const soundSettings = document.getElementById("sound-settings");
+    const octaveInputs = document.querySelectorAll('input[name="octave"]');
+    const volumeControl = document.getElementById("volume-control");
+    const volumeValue = document.getElementById("volume-value");
+
+    const NOTE_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
+    const BASE_MIN_MIDI = 60;
+    const BASE_MAX_MIDI = 83;
+    const OCTAVE_LABELS = {
+      "-12": "Low",
+      "0": "Middle",
+      "12": "High"
+    };
+
+    let audioContext;
+    let oscillator;
+    let gainNode;
+    let isPlaying = false;
+    let activePointerId = null;
+    let currentBaseMidi = 71;
+    let octaveShift = 0;
+    let volumeLevel = Number(volumeControl.value) / 100;
+
+    function midiToFrequency(midi) {
+      return 440 * Math.pow(2, (midi - 69) / 12);
+    }
+
+    function midiToLabel(midi) {
+      const note = NOTE_NAMES[midi % 12];
+      const octave = Math.floor(midi / 12) - 1;
+      return note + octave;
+    }
+
+    function clamp(value, min, max) {
+      return Math.min(Math.max(value, min), max);
+    }
+
+    function getTargetGain() {
+      return volumeLevel * 0.2;
+    }
+
+    function syncSettingsText() {
+      soundSettings.textContent = `Octave: ${OCTAVE_LABELS[String(octaveShift)]} | Volume: ${Math.round(volumeLevel * 100)}%`;
+      volumeValue.textContent = `${Math.round(volumeLevel * 100)}%`;
+    }
+
+    function syncAriaRange() {
+      playStrip.setAttribute("aria-valuemin", String(BASE_MIN_MIDI + octaveShift));
+      playStrip.setAttribute("aria-valuemax", String(BASE_MAX_MIDI + octaveShift));
+    }
+
+    function updateFromMidi(midi) {
+      const safeMidi = clamp(midi, BASE_MIN_MIDI, BASE_MAX_MIDI);
+      const ratio = 1 - (safeMidi - BASE_MIN_MIDI) / (BASE_MAX_MIDI - BASE_MIN_MIDI);
+      const rect = playStrip.getBoundingClientRect();
+      const clientY = rect.top + ratio * rect.height;
+      updateFromClientY(clientY);
+    }
+
+    async function ensureAudio() {
+      if (!audioContext) {
+        audioContext = new window.AudioContext();
+        oscillator = audioContext.createOscillator();
+        gainNode = audioContext.createGain();
+
+        oscillator.type = "sawtooth";
+        oscillator.connect(gainNode);
+        gainNode.connect(audioContext.destination);
+
+        gainNode.gain.value = 0;
+        oscillator.start();
+      }
+
+      if (audioContext.state === "suspended") {
+        await audioContext.resume();
+      }
+    }
+
+    function setPlayingState(playing) {
+      if (!gainNode || !audioContext) {
+        return;
+      }
+
+      const now = audioContext.currentTime;
+      gainNode.gain.cancelScheduledValues(now);
+      gainNode.gain.setValueAtTime(gainNode.gain.value, now);
+      gainNode.gain.linearRampToValueAtTime(playing ? getTargetGain() : 0, now + 0.04);
+
+      document.body.classList.toggle("is-playing", playing);
+      isPlaying = playing;
+    }
+
+    function renderNote(baseMidi) {
+      currentBaseMidi = clamp(baseMidi, BASE_MIN_MIDI, BASE_MAX_MIDI);
+      const ratio = 1 - (currentBaseMidi - BASE_MIN_MIDI) / (BASE_MAX_MIDI - BASE_MIN_MIDI);
+      const midi = currentBaseMidi + octaveShift;
+      const frequency = midiToFrequency(midi);
+      const label = midiToLabel(midi);
+
+      if (oscillator && audioContext) {
+        oscillator.frequency.setTargetAtTime(frequency, audioContext.currentTime, 0.015);
+      }
+
+      playIndicator.style.top = `${ratio * 100}%`;
+      noteLabel.textContent = label;
+      noteFrequency.textContent = `${frequency.toFixed(2)} Hz`;
+      playStrip.setAttribute("aria-valuenow", String(midi));
+      playStrip.setAttribute("aria-valuetext", label);
+    }
+
+    function updateFromClientY(clientY) {
+      const rect = playStrip.getBoundingClientRect();
+      const ratio = clamp((clientY - rect.top) / rect.height, 0, 1);
+      const inverse = 1 - ratio;
+      const baseMidi = Math.round(BASE_MIN_MIDI + inverse * (BASE_MAX_MIDI - BASE_MIN_MIDI));
+      renderNote(baseMidi);
+    }
+
+    async function startPlaying(event) {
+      await ensureAudio();
+      activePointerId = event.pointerId;
+      playStrip.setPointerCapture(event.pointerId);
+      updateFromClientY(event.clientY);
+      setPlayingState(true);
+    }
+
+    function stopPlaying(pointerId) {
+      if (pointerId !== null && activePointerId !== pointerId) {
+        return;
+      }
+
+      activePointerId = null;
+      setPlayingState(false);
+    }
+
+    playStrip.addEventListener("pointerdown", (event) => {
+      event.preventDefault();
+      startPlaying(event);
+    });
+
+    playStrip.addEventListener("pointermove", (event) => {
+      if (!isPlaying || event.pointerId !== activePointerId) {
+        return;
+      }
+
+      updateFromClientY(event.clientY);
+    });
+
+    playStrip.addEventListener("pointerup", (event) => {
+      stopPlaying(event.pointerId);
+    });
+
+    playStrip.addEventListener("pointercancel", (event) => {
+      stopPlaying(event.pointerId);
+    });
+
+    playStrip.addEventListener("lostpointercapture", () => {
+      stopPlaying(null);
+    });
+
+    playStrip.addEventListener("keydown", async (event) => {
+      let nextMidi = currentBaseMidi;
+
+      if (event.key === "ArrowUp") {
+        nextMidi = clamp(currentBaseMidi + 1, BASE_MIN_MIDI, BASE_MAX_MIDI);
+      } else if (event.key === "ArrowDown") {
+        nextMidi = clamp(currentBaseMidi - 1, BASE_MIN_MIDI, BASE_MAX_MIDI);
+      } else if (event.key === " " || event.key === "Enter") {
+        event.preventDefault();
+        await ensureAudio();
+        setPlayingState(true);
+        return;
+      } else {
+        return;
+      }
+
+      event.preventDefault();
+      updateFromMidi(nextMidi);
+    });
+
+    playStrip.addEventListener("keyup", (event) => {
+      if (event.key === " " || event.key === "Enter") {
+        stopPlaying(null);
+      }
+    });
+
+    octaveInputs.forEach((input) => {
+      input.addEventListener("change", () => {
+        if (!input.checked) {
+          return;
+        }
+
+        octaveShift = Number(input.value);
+        syncAriaRange();
+        renderNote(currentBaseMidi);
+      });
+    });
+
+    volumeControl.addEventListener("input", () => {
+      volumeLevel = Number(volumeControl.value) / 100;
+      syncSettingsText();
+
+      if (isPlaying) {
+        setPlayingState(true);
+      }
+    });
+
+    syncAriaRange();
+    syncSettingsText();
+    updateFromMidi(currentBaseMidi);
+  </script>
+</body>
+</html>
